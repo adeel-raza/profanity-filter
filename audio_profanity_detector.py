@@ -89,6 +89,7 @@ class AudioProfanityDetector:
             audio_path = temp_dir / 'audio.wav'
             cmd = [
                 'ffmpeg', '-i', str(video_path),
+                '-map', '0:a:0',
                 '-ar', '16000',  # Whisper expects 16kHz
                 '-ac', '1',  # Mono
                 '-loglevel', 'error',

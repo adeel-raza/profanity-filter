@@ -29,7 +29,6 @@ sample/*faster_whisper*
 processing_log.txt
 *.tmp
 *.temp
-
 # IDE
 .vscode/
 .idea/
@@ -40,6 +39,9 @@ processing_log.txt
 # OS
 .DS_Store
 Thumbs.db
+
+# Local agent handoff (not part of the repo)
+HANDOFF.md
 
 # Model cache (Whisper downloads models)
 .whisper/

@@ -5,6 +5,18 @@ All notable changes to this project will be documented in this file.
 ## [Unreleased]
 
 ### Fixed
+- **Leftover original subtitle tracks**: Mute, single-range cuts, no-profanity
+  copies, and the Gradio no-profanity path no longer keep source subtitle
+  tracks (text or image). `clean.py` attaches the cleaned subtitle as the only
+  default track. Whisper-generated tracks are tagged `eng`; supplied subtitle
+  files keep a language only when the file itself or a language filename token
+  makes it known, otherwise `und`.
+- **TrueHD copy into MP4**: Stream copy of TrueHD audio into MP4 can fail and
+  leave a partial file. The no-profanity copy now retries with video copied and
+  audio re-encoded to AAC. If that also fails, the partial output is deleted
+  and the command exits non-zero.
+- **First audio track**: Detection, mute, cut, and no-profanity copy keep the
+  first audio stream (`0:a:0`). Extra source audio tracks are not copied.
 - **Hugging Face / Gradio false "0 profanity"**: Resolve uploaded file paths
   correctly (Gradio FileData basename-only `.name` broke FFmpeg and was
   reported as a clean video). Fail loudly on empty transcripts; use `base`

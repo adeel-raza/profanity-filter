@@ -15,10 +15,122 @@ from pathlib import Path
 from typing import List, Tuple
 
 from audio_profanity_detector_fast import AudioProfanityDetectorFast, MissingBinaryError
-from video_cutter import VideoCutter
+from video_cutter import VideoCutter, copy_video_audio_streams
 from timestamp_merger import TimestampMerger
 from subtitle_processor import SubtitleProcessor
 from generate_subtitles import generate_subtitles, write_srt_from_words
+
+# ISO 639-1 plus common 639-2 codes used in subtitle filenames / tags.
+_KNOWN_SUBTITLE_LANGUAGES = {
+    'aa', 'ab', 'ae', 'af', 'ak', 'am', 'an', 'ar', 'as', 'av', 'ay', 'az',
+    'ba', 'be', 'bg', 'bh', 'bi', 'bm', 'bn', 'bo', 'br', 'bs',
+    'ca', 'ce', 'ch', 'co', 'cr', 'cs', 'cu', 'cv', 'cy',
+    'da', 'de', 'dv', 'dz',
+    'ee', 'el', 'en', 'eo', 'es', 'et', 'eu',
+    'fa', 'ff', 'fi', 'fj', 'fo', 'fr', 'fy',
+    'ga', 'gd', 'gl', 'gn', 'gu', 'gv',
+    'ha', 'he', 'hi', 'ho', 'hr', 'ht', 'hu', 'hy', 'hz',
+    'ia', 'id', 'ie', 'ig', 'ii', 'ik', 'io', 'is', 'it', 'iu',
+    'ja', 'jv',
+    'ka', 'kg', 'ki', 'kj', 'kk', 'kl', 'km', 'kn', 'ko', 'kr', 'ks', 'ku', 'kv', 'kw', 'ky',
+    'la', 'lb', 'lg', 'li', 'ln', 'lo', 'lt', 'lu', 'lv',
+    'mg', 'mh', 'mi', 'mk', 'ml', 'mn', 'mr', 'ms', 'mt', 'my',
+    'na', 'nb', 'nd', 'ne', 'ng', 'nl', 'nn', 'no', 'nr', 'nv', 'ny',
+    'oc', 'oj', 'om', 'or', 'os',
+    'pa', 'pi', 'pl', 'ps', 'pt',
+    'qu',
+    'rm', 'rn', 'ro', 'ru', 'rw',
+    'sa', 'sc', 'sd', 'se', 'sg', 'si', 'sk', 'sl', 'sm', 'sn', 'so', 'sq', 'sr', 'ss', 'st', 'su', 'sv', 'sw',
+    'ta', 'te', 'tg', 'th', 'ti', 'tk', 'tl', 'tn', 'to', 'tr', 'ts', 'tt', 'tw', 'ty',
+    'ug', 'uk', 'ur', 'uz',
+    've', 'vi', 'vo',
+    'wa', 'wo',
+    'xh',
+    'yi', 'yo',
+    'za', 'zh', 'zu',
+    'eng', 'fra', 'fre', 'deu', 'ger', 'spa', 'ita', 'por', 'rus', 'jpn', 'kor',
+    'zho', 'chi', 'nld', 'dut', 'swe', 'nor', 'dan', 'fin', 'pol', 'ces', 'cze',
+    'hun', 'ron', 'rum', 'ell', 'gre', 'heb', 'ara', 'hin', 'tur', 'vie', 'tha',
+    'ukr', 'ces', 'slk', 'slo', 'hrv', 'srp', 'bul', 'slv', 'lit', 'lav', 'est',
+}
+
+
+def _normalize_language_code(value: str) -> str:
+    code = (value or '').strip().lower().replace('_', '-')
+    if not code or code in {'und', 'n/a', 'unknown'}:
+        return ''
+    primary = code.split('-', 1)[0]
+    if primary in _KNOWN_SUBTITLE_LANGUAGES:
+        return primary
+    return ''
+
+
+def _language_from_supplied_subtitle(subtitle_path: Path) -> str:
+    """Return a language only when the subtitle file itself makes it reliable."""
+    try:
+        import json
+        import subprocess
+        result = subprocess.run(
+            [
+                'ffprobe', '-v', 'error',
+                '-select_streams', 's:0',
+                '-show_entries', 'stream_tags=language',
+                '-of', 'json',
+                str(subtitle_path),
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        streams = json.loads(result.stdout or '{}').get('streams') or []
+        if streams:
+            tagged = _normalize_language_code(
+                str((streams[0].get('tags') or {}).get('language') or '')
+            )
+            if tagged:
+                return tagged
+    except Exception:
+        pass
+
+    stem_parts = Path(subtitle_path).stem.split('.')
+    if len(stem_parts) >= 2:
+        from_name = _normalize_language_code(stem_parts[-1])
+        if from_name:
+            return from_name
+    return ''
+
+
+def _cleaned_subtitle_language(subtitle_input: Path, from_transcript: bool) -> str:
+    """Tag Whisper-generated tracks as English; otherwise use a known file language."""
+    if from_transcript or subtitle_input is None:
+        return 'eng'
+    return _language_from_supplied_subtitle(subtitle_input) or 'und'
+
+
+def _attach_cleaned_subtitles(video_path: Path, subtitle_path: Path, language: str) -> None:
+    """Mux the cleaned subtitle as the only subtitle track, marked default."""
+    import subprocess
+    temp_muxed = video_path.with_name(f"{video_path.stem}_with_subs{video_path.suffix}")
+    cmd = [
+        'ffmpeg', '-i', str(video_path), '-i', str(subtitle_path),
+        '-map', '0:v:0?',
+        '-map', '0:a:0?',
+        '-map', '1:0',
+        '-c:v', 'copy',
+        '-c:a', 'copy',
+    ]
+    if video_path.suffix.lower() == '.mp4':
+        cmd.extend(['-c:s', 'mov_text'])
+    else:
+        cmd.extend(['-c:s', 'copy'])
+    cmd.extend([
+        '-disposition:s:0', 'default',
+        '-metadata:s:s:0', f'language={language}',
+        '-loglevel', 'error',
+        '-y', str(temp_muxed),
+    ])
+    subprocess.run(cmd, check=True)
+    os.replace(temp_muxed, video_path)
 
 
 def _write_subs_from_original_timeline(
@@ -303,12 +415,14 @@ def main():
         print()
     
     if not all_segments:
-        print("No profanity detected. Copying video as-is...")
-        import shutil
-        shutil.copy2(input_path, output_path)
+        print("No profanity detected. Copying video/audio without source subtitles...")
+        if not copy_video_audio_streams(input_path, output_path):
+            print("Error: Failed to copy video")
+            sys.exit(1)
         print(f"Output saved to: {output_path}")
         
         # Process subtitles even if no video cuts needed
+        output_subtitle = None
         output_base = output_path.stem
         output_dir = output_path.parent
         if subtitle_input:
@@ -335,6 +449,22 @@ def main():
             )
             if output_subtitle:
                 print(f"Cleaned subtitles saved to: {output_subtitle}")
+
+        if (
+            output_subtitle
+            and Path(output_subtitle).exists()
+            and output_path.suffix.lower() in {'.mp4', '.mkv'}
+        ):
+            try:
+                print("Attaching cleaned subtitles as the default track...")
+                _attach_cleaned_subtitles(
+                    output_path,
+                    Path(output_subtitle),
+                    _cleaned_subtitle_language(subtitle_input, subtitle_input is None),
+                )
+                print(f"✓ Subtitles attached inside: {output_path}")
+            except Exception as e:
+                print(f"⚠ Warning: Failed to attach subtitles into video: {e}")
         
         return
     
@@ -342,9 +472,10 @@ def main():
     print("Step 3: Processing detected segments in video...")
     print("-" * 60)
     if not all_segments:
-        print("  WARNING: No segments to remove! Video will be copied as-is.")
-        import shutil
-        shutil.copy2(input_path, output_path)
+        print("  WARNING: No segments to remove! Copying video/audio without source subtitles.")
+        if not copy_video_audio_streams(input_path, output_path):
+            print("Error: Failed to copy video")
+            sys.exit(1)
         print(f"  Video copied to: {output_path}")
     else:
         action_label = "Muting" if args.mute_only else "Removing"
@@ -448,25 +579,11 @@ def main():
     try:
         if output_subtitle and output_subtitle.exists() and output_path.suffix.lower() in {'.mp4', '.mkv'}:
             print("\nAttaching subtitles track to the cleaned video for auto-display...")
-            import subprocess
-            temp_muxed = output_path.with_name(f"{output_path.stem}_with_subs{output_path.suffix}")
-            # For MP4, convert SRT to mov_text; for MKV, we can copy srt
-            if output_path.suffix.lower() == '.mp4':
-                cmd = [
-                    'ffmpeg', '-i', str(output_path), '-i', str(output_subtitle),
-                    '-map', '0', '-map', '1', '-c:v', 'copy', '-c:a', 'copy', '-c:s', 'mov_text',
-                    '-metadata:s:s:0', 'language=en', '-loglevel', 'error', '-y', str(temp_muxed)
-                ]
-            else:  # .mkv
-                cmd = [
-                    'ffmpeg', '-i', str(output_path), '-i', str(output_subtitle),
-                    '-map', '0', '-map', '1', '-c', 'copy',
-                    '-metadata:s:s:0', 'language=en', '-loglevel', 'error', '-y', str(temp_muxed)
-                ]
-            subprocess.run(cmd, check=True)
-            # Replace original with muxed to keep expected filename
-            import os
-            os.replace(temp_muxed, output_path)
+            _attach_cleaned_subtitles(
+                output_path,
+                output_subtitle,
+                _cleaned_subtitle_language(subtitle_input, subtitle_input is None),
+            )
             print(f"✓ Subtitles attached inside: {output_path}")
     except Exception as e:
         print(f"⚠ Warning: Failed to attach subtitles into video: {e}")

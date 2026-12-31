@@ -299,7 +299,7 @@ class AudioProfanityDetectorFast:
             if self.dialog_enhance:
                 # Emphasize vocal range, normalize dynamics, modest amplification
                 filter_chain = 'highpass=f=200,lowpass=f=3500,dynaudnorm=f=75,volume=1.3'
-            cmd = ['ffmpeg', '-i', str(video_path)]
+            cmd = ['ffmpeg', '-i', str(video_path), '-map', '0:a:0']
             if filter_chain:
                 cmd += ['-af', filter_chain]
             cmd += [

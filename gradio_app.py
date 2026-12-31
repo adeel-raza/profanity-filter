@@ -9,11 +9,9 @@ import os
 from pathlib import Path
 import sys
 from io import StringIO
-import shutil
-
 # Import cleaning components
 from audio_profanity_detector_fast import AudioProfanityDetectorFast
-from video_cutter import VideoCutter
+from video_cutter import VideoCutter, copy_video_audio_streams
 from timestamp_merger import TimestampMerger
 from subtitle_processor import SubtitleProcessor
 
@@ -159,9 +157,9 @@ def clean_video(video_file, subtitle_file, whisper_model=DEFAULT_WHISPER_MODEL, 
         
         if not all_segments:
             progress(0.6, desc="No profanity detected. Processing subtitles...")
-            log_messages.append("\nNo profanity detected. Copying video as-is...")
-            # Copy video as-is
-            shutil.copy2(input_video, output_video)
+            log_messages.append("\nNo profanity detected. Copying video/audio without source subtitles...")
+            if not copy_video_audio_streams(input_video, output_video):
+                raise Exception("Failed to copy video")
             
             # Process subtitles if provided
             cleaned_subtitle = None

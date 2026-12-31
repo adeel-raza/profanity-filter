@@ -98,6 +98,7 @@ class HybridProfanityDetector:
             cmd = [
                 'ffmpeg', '-ss', f'{start:.3f}', '-i', str(video_path),
                 '-t', f'{duration:.3f}',
+                '-map', '0:a:0',
                 '-ar', '16000',
                 '-ac', '1',
                 '-loglevel', 'error',

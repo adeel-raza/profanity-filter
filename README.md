@@ -45,7 +45,13 @@ cleaned subtitle file.
 - Removes matched speech by **cutting** the timeline, or keeps the timeline and
   **mutes** those intervals with `--mute-only` (typically ~2× faster video
   processing because the video stream is copied instead of re-encoded)
-- Outputs a cleaned video and a cleaned `.srt` subtitle file
+- Outputs a cleaned video and a cleaned `.srt` subtitle file. On MP4/MKV, the
+  cleaned subtitle is also muxed in as the only subtitle track and marked default.
+  Source subtitle tracks are dropped, including when `--mute-only` is used, a
+  single range is cut, or no profanity is detected. Whisper-generated tracks are
+  tagged `eng`; supplied subtitle files use a known language or `und`.
+  Detection and output keep the first audio stream. If a stream copy into MP4
+  fails (for example TrueHD audio), the copy retries with AAC audio.
 - Works much faster when you provide (or auto-detect) an existing subtitle file
   alongside the video
 - Includes a **Gradio web UI** (upload a video in the browser) as well as a CLI
@@ -787,6 +793,10 @@ This tool uses **faster-whisper** instead of standard OpenAI Whisper for signifi
    only re-encodes audio (no timeline cuts). On a ~53-minute GPU run this was
    **~167 s mute vs ~347 s cut** (~2× faster for the video step). Runtime length
    stays the same; detected swears become silent gaps instead of removed segments.
+   Source subtitle tracks are not copied; the cleaned subtitle is attached as the
+   default track. The same drop-source-subs rule applies to cuts and to the
+   no-profanity copy path. Only the first audio stream is kept, matching the
+   track sent to Whisper.
 4. Close other heavy applications during processing
 5. Consider `--model tiny` for speed (but may miss profanity on complex audio)
 6. Run overnight or during off-hours - quality over speed recommended
@@ -828,7 +838,13 @@ Options:
 
 ## Output Files
 
-- **Cleaned Video**: `[input]_cleaned.mp4` - Video with profanity segments removed
+- **Cleaned Video**: `[input]_cleaned.mp4` - Video with profanity segments removed.
+  For `.mp4` / `.mkv`, the cleaned subtitle track is embedded and marked default.
+  Original embedded subtitle tracks are not kept. Only the first audio stream is
+  kept. Whisper-generated tracks are tagged `eng`. A supplied subtitle file
+  keeps a language only when that file or its name makes the language known;
+  otherwise the tag is `und`. If copying TrueHD audio into MP4 fails, the
+  output audio is re-encoded to AAC.
 - **Cleaned Subtitles**: `[input]_cleaned.srt` - Subtitles with profanity filtered and timestamps adjusted
 
 ---

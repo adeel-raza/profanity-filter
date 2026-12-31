@@ -18,6 +18,99 @@ from typing import Dict, List, Optional, Tuple
 
 # Removed _extract_single_segment_worker - using sequential extraction instead
 
+def _ffmpeg_error_lines(stderr: str, limit: int = 12) -> List[str]:
+    return [line for line in (stderr or '').splitlines() if line.strip()][:limit]
+
+
+def _delete_partial_output(path: Path) -> None:
+    try:
+        if path.exists():
+            path.unlink()
+    except OSError:
+        pass
+
+
+def copy_video_audio_streams(input_path: Path, output_path: Path) -> bool:
+    """Copy video and the first audio track. Drop every source subtitle track.
+
+    Stream-copy is tried first. If that fails (for example TrueHD into MP4),
+    retry with video copied and audio re-encoded to AAC. On total failure,
+    delete any partial output and return False.
+    """
+    input_path = Path(input_path)
+    output_path = Path(output_path)
+    dest = output_path
+    tmp_path = None
+    try:
+        if input_path.resolve() == output_path.resolve():
+            tmp_path = output_path.with_name(
+                f"{output_path.stem}.avcopy{output_path.suffix}"
+            )
+            dest = tmp_path
+
+        copy_cmd = [
+            'ffmpeg', '-i', str(input_path),
+            '-map', '0:v',
+            '-map', '0:a:0?',
+            '-c', 'copy',
+            '-loglevel', 'error',
+            '-y', str(dest),
+        ]
+        copy_result = subprocess.run(copy_cmd, capture_output=True, text=True)
+        if copy_result.returncode == 0 and dest.exists() and dest.stat().st_size > 0:
+            if tmp_path is not None:
+                os.replace(tmp_path, output_path)
+            return True
+
+        print("  ✗ Stream copy of video/audio failed. Return code:", copy_result.returncode)
+        for line in _ffmpeg_error_lines(copy_result.stderr):
+            print("    " + line)
+        _delete_partial_output(dest)
+
+        cutter = VideoCutter()
+        audio_info = cutter._get_audio_stream_info(input_path)
+        if cutter._has_audio_stream(audio_info):
+            print("  Retrying with video copied and audio re-encoded to AAC...")
+            encode_cmd = [
+                'ffmpeg', '-i', str(input_path),
+                '-map', '0:v',
+                '-map', '0:a:0',
+                '-c:v', 'copy',
+                *cutter._build_audio_encode_args(audio_info),
+                '-loglevel', 'error',
+                '-y', str(dest),
+            ]
+            encode_result = subprocess.run(encode_cmd, capture_output=True, text=True)
+            if encode_result.returncode == 0 and dest.exists() and dest.stat().st_size > 0:
+                if tmp_path is not None:
+                    os.replace(tmp_path, output_path)
+                return True
+            print(
+                "  ✗ AAC fallback copy failed. Return code:",
+                encode_result.returncode,
+            )
+            for line in _ffmpeg_error_lines(encode_result.stderr):
+                print("    " + line)
+            _delete_partial_output(dest)
+
+        print("  ✗ Failed to copy video/audio streams")
+        if tmp_path is None:
+            _delete_partial_output(output_path)
+        return False
+    except Exception as e:
+        print(f"  Error copying video/audio streams: {e}")
+        _delete_partial_output(dest)
+        if tmp_path is None:
+            _delete_partial_output(output_path)
+        return False
+    finally:
+        if tmp_path is not None and tmp_path.exists() and tmp_path != output_path:
+            try:
+                tmp_path.unlink()
+            except OSError:
+                pass
+
+
 class VideoCutter:
     """Cuts out segments from video using FFmpeg with quality-preserving encoding"""
 
@@ -40,11 +133,9 @@ class VideoCutter:
             True if successful, False otherwise
         """
         if not segments_to_remove:
-            # No segments to remove, just copy
-            print("  No segments to process - copying video as-is")
-            import shutil
-            shutil.copy2(input_path, output_path)
-            return True
+            # No segments to remove: keep timeline, drop source subtitle tracks.
+            print("  No segments to process - copying video/audio without source subtitles")
+            return copy_video_audio_streams(input_path, output_path)
         
         print(f"  Processing {len(segments_to_remove)} segment(s) to remove...")
         
@@ -87,10 +178,8 @@ class VideoCutter:
             final_segments.append((start, end))
         
         if not final_segments:
-            print("  Warning: No valid segments after duration validation - copying video as-is")
-            import shutil
-            shutil.copy2(input_path, output_path)
-            return True
+            print("  Warning: No valid segments after duration validation - copying video/audio without source subtitles")
+            return copy_video_audio_streams(input_path, output_path)
 
         if mute_only:
             print("  Mute-only mode enabled: preserving timeline and muting audio in detected intervals")
@@ -118,18 +207,14 @@ class VideoCutter:
                        segments_to_mute: List[Tuple[float, float]]) -> bool:
         """Mute audio only in the provided time intervals while preserving video duration."""
         if not segments_to_mute:
-            print("  No segments to mute - copying video as-is")
-            import shutil
-            shutil.copy2(input_path, output_path)
-            return True
+            print("  No segments to mute - copying video/audio without source subtitles")
+            return copy_video_audio_streams(input_path, output_path)
 
         audio_info = self._get_audio_stream_info(input_path)
         valid_segments = [(s, e) for s, e in segments_to_mute if e > s]
         if not valid_segments:
-            print("  No valid mute intervals - copying video as-is")
-            import shutil
-            shutil.copy2(input_path, output_path)
-            return True
+            print("  No valid mute intervals - copying video/audio without source subtitles")
+            return copy_video_audio_streams(input_path, output_path)
 
         audio_encode_args = self._build_mute_audio_encode_args(
             audio_info, output_path.suffix.lower()
@@ -181,15 +266,15 @@ class VideoCutter:
         audio_filter: str,
         audio_encode_args: List[str],
     ) -> bool:
-        """Mute with one portable -af pass while copying video/subtitle streams."""
+        """Mute with one portable -af pass while copying the primary video stream."""
         try:
+            # Drop every source subtitle stream (text or image). The cleaned
+            # subtitle track is attached later by clean.py.
             cmd = [
                 'ffmpeg', '-i', str(input_path),
                 '-map', '0:v:0?',
                 '-map', '0:a:0?',
-                '-map', '0:s?',
                 '-c:v', 'copy',
-                '-c:s', 'copy',
                 '-af', audio_filter,
                 *audio_encode_args,
                 *self._mute_container_args(output_path),
@@ -199,23 +284,6 @@ class VideoCutter:
             result = subprocess.run(cmd, capture_output=True, text=True)
             if result.returncode == 0:
                 print("  ✓ Audio muting complete")
-                return True
-
-            print("  ⚠ Mute with subtitle copy failed; retrying without subtitle streams...")
-            cmd_no_subs = [
-                'ffmpeg', '-i', str(input_path),
-                '-map', '0:v:0?',
-                '-map', '0:a:0?',
-                '-c:v', 'copy',
-                '-af', audio_filter,
-                *audio_encode_args,
-                *self._mute_container_args(output_path),
-                '-loglevel', 'error',
-                '-y', str(output_path)
-            ]
-            result = subprocess.run(cmd_no_subs, capture_output=True, text=True)
-            if result.returncode == 0:
-                print("  ✓ Audio muting complete (subtitle streams not copied)")
                 return True
 
             print("  ✗ FFmpeg mute command failed. Return code:", result.returncode)
@@ -334,15 +402,15 @@ class VideoCutter:
         audio_encode_args: List[str],
     ) -> bool:
         """Replace primary audio with muted track; keep original video timeline."""
+        # Drop every source subtitle stream (text or image). The cleaned
+        # subtitle track is attached later by clean.py.
         cmd = [
             'ffmpeg',
             '-i', str(input_path),
             '-i', str(muted_audio_path),
             '-map', '0:v:0?',
             '-map', '1:a:0',
-            '-map', '0:s?',
             '-c:v', 'copy',
-            '-c:s', 'copy',
             *audio_encode_args,
             *self._mute_container_args(output_path),
             '-loglevel', 'error',
@@ -351,24 +419,6 @@ class VideoCutter:
         result = subprocess.run(cmd, capture_output=True, text=True)
         if result.returncode == 0:
             print("  ✓ Audio muting complete")
-            return True
-
-        print("  ⚠ Mux with subtitle copy failed; retrying without subtitle streams...")
-        cmd_no_subs = [
-            'ffmpeg',
-            '-i', str(input_path),
-            '-i', str(muted_audio_path),
-            '-map', '0:v:0?',
-            '-map', '1:a:0',
-            '-c:v', 'copy',
-            *audio_encode_args,
-            *self._mute_container_args(output_path),
-            '-loglevel', 'error',
-            '-y', str(output_path)
-        ]
-        result = subprocess.run(cmd_no_subs, capture_output=True, text=True)
-        if result.returncode == 0:
-            print("  ✓ Audio muting complete (subtitle streams not copied)")
             return True
 
         print("  ✗ Failed to mux muted audio. Return code:", result.returncode)
@@ -789,8 +839,11 @@ class VideoCutter:
                     '-i', str(input_path),
                     '-ss', f'{start:.3f}',
                     '-t', f'{duration:.3f}',
-                    *video_args,
+                    '-map', '0:v:0',
                 ]
+                if has_audio:
+                    cmd.extend(['-map', '0:a:0'])
+                cmd.extend(video_args)
                 if has_audio:
                     cmd.extend(audio_encode_args)
                 else:
@@ -808,7 +861,7 @@ class VideoCutter:
                     if has_audio:
                         filter_parts.append(
                             f"[0:v]trim=start={start:.3f}:end={end:.3f},setpts=PTS-STARTPTS[v{i}];"
-                            f"[0:a]atrim=start={start:.3f}:end={end:.3f},asetpts=PTS-STARTPTS[a{i}]"
+                            f"[0:a:0]atrim=start={start:.3f}:end={end:.3f},asetpts=PTS-STARTPTS[a{i}]"
                         )
                         concat_labels.append(f"[v{i}][a{i}]")
                     else:
